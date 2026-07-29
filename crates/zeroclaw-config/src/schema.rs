@@ -28161,6 +28161,9 @@ wire_api = "ws"
         let _ = fs::remove_dir_all(default_config_dir).await;
     }
 
+    // Unix-only: drives resolution through `HOME` and an absolute POSIX path,
+    // and `EnvValueGuard` itself is `cfg(unix)`.
+    #[cfg(unix)]
     #[test]
     async fn classify_runtime_config_kind_uses_runtime_resolution_source() {
         let _env_guard = env_override_lock().await;

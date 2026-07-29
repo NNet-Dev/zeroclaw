@@ -800,6 +800,9 @@ mod tests {
         assert_eq!(pwd_result.output.trim(), expected.display().to_string());
     }
 
+    // Unix-only: drives a POSIX `printf` escape sequence, and
+    // `unrestricted_shell_test_security` itself is `cfg(unix)`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn shell_strips_ansi_from_output() {
         let tool = ShellTool::new(unrestricted_shell_test_security(), test_runtime());
