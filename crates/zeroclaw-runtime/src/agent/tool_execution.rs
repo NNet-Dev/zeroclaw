@@ -1,6 +1,7 @@
 //! Tool execution helpers extracted from `loop_`.
 
 use anyhow::Result;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -8,13 +9,13 @@ use crate::approval::ApprovalManager;
 use crate::observability::{Observer, ObserverEvent};
 use crate::tools::{ActivatedToolSet, Tool};
 use tokio::sync::mpsc::Sender;
-use zeroclaw_api::agent::TurnEvent;
+use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use zeroclaw_api::diagnostics::Diagnostic;
 use zeroclaw_tools::diagnostics::parse_diagnostics;
 
 // Items that still live in `loop_` — import via the parent module.
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
-use super::turn::TurnMeta;
+use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -44,6 +45,7 @@ pub(crate) struct ToolDispatchContext<'a> {
     pub tools_registry: &'a [Box<dyn Tool>],
     pub activated_tools: Option<&'a std::sync::Arc<std::sync::Mutex<ActivatedToolSet>>>,
     pub excluded_tools: &'a [String],
+    pub model_switch_callback: Option<&'a ModelSwitchCallback>,
 }
 
 fn is_excluded_tool(name: &str, excluded_tools: &[String]) -> bool {
@@ -71,6 +73,7 @@ fn unavailable_tool_outcome(
         result: Some(scrub_credentials(&reason)),
         channel: Some(meta.channel_name.to_string()),
         agent_alias: meta.agent_alias.map(|s| s.to_string()),
+        parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
         turn_id: Some(meta.turn_id.to_string()),
     });
     ToolExecutionOutcome {
@@ -125,6 +128,7 @@ pub(crate) async fn execute_one_tool(
         arguments: Some(full_args.clone()),
         channel: Some(meta.channel_name.to_string()),
         agent_alias: meta.agent_alias.map(|s| s.to_string()),
+        parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
         turn_id: Some(meta.turn_id.to_string()),
     });
     let start = Instant::now();
@@ -183,6 +187,7 @@ pub(crate) async fn execute_one_tool(
             result: Some(scrub_credentials(&reason)),
             channel: Some(meta.channel_name.to_string()),
             agent_alias: meta.agent_alias.map(|s| s.to_string()),
+            parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
             turn_id: Some(meta.turn_id.to_string()),
         });
         return Ok(ToolExecutionOutcome {
@@ -252,14 +257,21 @@ pub(crate) async fn execute_one_tool(
     let tool_future = tool
         .execute(call_arguments.clone())
         .instrument(tool_span.clone());
-    let tool_result = if let Some(token) = cancellation_token {
-        tokio::select! {
-            () = token.cancelled() => return Err(ToolLoopCancelled.into()),
-            result = tool_future => result,
+    let execute = async {
+        if let Some(token) = cancellation_token {
+            tokio::select! {
+                () = token.cancelled() => Err::<_, anyhow::Error>(ToolLoopCancelled.into()),
+                result = tool_future => Ok(result),
+            }
+        } else {
+            Ok(tool_future.await)
         }
-    } else {
-        tool_future.await
     };
+    let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
+        scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
+    } else {
+        execute.await
+    }?;
 
     let outcome = {
         let _result_guard = tool_span.entered();
@@ -319,6 +331,7 @@ pub(crate) async fn execute_one_tool(
                         result: Some(scrub_credentials(normalized_output)),
                         channel: Some(meta.channel_name.to_string()),
                         agent_alias: meta.agent_alias.map(|s| s.to_string()),
+                        parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
                         turn_id: Some(meta.turn_id.to_string()),
                     });
                     let diagnostics = diagnostics_from_result(call_name, &call_arguments, &r);
@@ -342,6 +355,7 @@ pub(crate) async fn execute_one_tool(
                         result: Some(scrub_credentials(&reason)),
                         channel: Some(meta.channel_name.to_string()),
                         agent_alias: meta.agent_alias.map(|s| s.to_string()),
+                        parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
                         turn_id: Some(meta.turn_id.to_string()),
                     });
                     Ok(ToolExecutionOutcome {
@@ -381,6 +395,7 @@ pub(crate) async fn execute_one_tool(
                     result: Some(scrub_credentials(&reason)),
                     channel: Some(meta.channel_name.to_string()),
                     agent_alias: meta.agent_alias.map(|s| s.to_string()),
+                    parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
                     turn_id: Some(meta.turn_id.to_string()),
                 });
                 Ok(ToolExecutionOutcome {
@@ -404,6 +419,10 @@ pub(crate) async fn execute_one_tool(
                 id: event_call_id.clone(),
                 name: call_name.to_string(),
                 output: scrub_credentials(&out.output),
+                artifact: out
+                    .output_data
+                    .as_ref()
+                    .and_then(ToolArtifact::from_delivered_data),
             })
             .await;
     }
@@ -674,6 +693,7 @@ mod tests {
         // execute_one_tool must recover the poisoned lock and resolve
         // the activated tool without panicking.
         let meta = crate::agent::turn::TurnMeta {
+            parent_agent_alias: None,
             agent_alias: None,
             turn_id: "test-turn-id",
             channel_name: "test",
@@ -686,6 +706,7 @@ mod tests {
                 tools_registry: &[], // no static tools - force activated-tools path
                 activated_tools: Some(&activated),
                 excluded_tools: &[],
+                model_switch_callback: None,
             },
             &meta,
             &NoopObserver,
@@ -727,6 +748,7 @@ mod tests {
             .activate("docker-mcp__extract_text".into(), activated_tool);
 
         let meta = crate::agent::turn::TurnMeta {
+            parent_agent_alias: None,
             agent_alias: None,
             turn_id: "test-turn-id",
             channel_name: "test",
@@ -740,6 +762,7 @@ mod tests {
                 tools_registry: &[],
                 activated_tools: Some(&activated),
                 excluded_tools: &excluded,
+                model_switch_callback: None,
             },
             &meta,
             &NoopObserver,
