@@ -21,7 +21,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
@@ -66,9 +66,12 @@ const ROTATE_POLL: Duration = Duration::from_secs(15);
 /// Everything the bridge needs to register with, and verify, a relay.
 #[derive(Clone)]
 pub struct RelayBridgeConfig {
-    /// Relay `host:port` to dial.
+    /// Relay uplink to dial (see [`UplinkTarget::parse`]): `host:port` /
+    /// `tcp+tls://host:port` (outer TLS), `unix:///path`, or
+    /// `vsock://<cid>:<port>` (Linux; from a Nitro enclave the parent is CID 3).
     pub relay_addr: String,
     /// Server name presented for the relay's outer TLS cert (its SAN).
+    /// Meaningful only on the tcp+tls carrier.
     pub relay_host: String,
     /// Opaque node-id this daemon claims (clients dial it).
     pub node_id: String,
@@ -282,6 +285,10 @@ pub fn request_node_id_rotation(data_dir: &std::path::Path) -> Result<()> {
 /// retires the old link. With
 /// rotation off (or an operator-pinned id) it is just a single link.
 pub async fn run_relay_bridge(cfg: RelayBridgeConfig, cancel: CancellationToken) -> Result<()> {
+    // Fail fast on an unparseable uplink or trust knobs the carrier cannot
+    // honor - BEFORE the reconnect loop, which would otherwise retry a
+    // permanently-broken config forever.
+    validate_uplink_config(&cfg, &UplinkTarget::parse(&cfg.relay_addr)?)?;
     if !cfg.rotation_allowed {
         return serve_link(cfg, cancel, None).await;
     }
@@ -430,6 +437,146 @@ async fn wait_for_rotation(cfg: &RelayBridgeConfig, cancel: &CancellationToken) 
     }
 }
 
+/// Where the bridge dials its persistent relay uplink, parsed from
+/// `[relay].url`.
+///
+/// - `"host:port"` or `"tcp+tls://host:port"` - outer TLS over TCP to a
+///   (possibly remote) relay. The ONLY carrier where the outer-TLS trust knobs
+///   (`relay_ca_path` / `tofu` / `relay_insecure` / outer client certs) apply.
+/// - `"unix:///path"` - the relay protocol over a Unix socket to a forwarder
+///   on the same host boundary. No outer TLS: the counterparty IS the host, so
+///   an outer layer defends nothing there; all trust rides the end-to-end
+///   inner mTLS, exactly as on the TCP path.
+/// - `"vsock://<cid>:<port>"` - AF_VSOCK (Linux). The enclave carrier: from an
+///   AWS Nitro enclave the parent instance is always CID 3, and vsock is the
+///   only I/O channel a Nitro enclave has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UplinkTarget {
+    TcpTls { addr: String },
+    Unix { path: std::path::PathBuf },
+    Vsock { cid: u32, port: u32 },
+}
+
+impl UplinkTarget {
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            anyhow::bail!("[relay] url is empty");
+        }
+        if let Some(rest) = s.strip_prefix("unix://") {
+            if rest.is_empty() {
+                anyhow::bail!(
+                    "unix:// relay uplink needs a socket path (unix:///run/zeroclaw/relay.sock)"
+                );
+            }
+            return Ok(UplinkTarget::Unix {
+                path: std::path::PathBuf::from(rest),
+            });
+        }
+        if let Some(rest) = s.strip_prefix("vsock://") {
+            let (cid, port) = rest.split_once(':').ok_or_else(|| {
+                anyhow::Error::msg("vsock:// relay uplink is vsock://<cid>:<port> (from a Nitro enclave the parent is CID 3)")
+            })?;
+            let cid: u32 = cid
+                .parse()
+                .with_context(|| format!("vsock cid '{cid}' is not a u32"))?;
+            let port: u32 = port
+                .parse()
+                .with_context(|| format!("vsock port '{port}' is not a u32"))?;
+            return Ok(UplinkTarget::Vsock { cid, port });
+        }
+        if let Some(rest) = s.strip_prefix("tcp+tls://") {
+            if rest.is_empty() {
+                anyhow::bail!("tcp+tls:// relay uplink needs host:port");
+            }
+            return Ok(UplinkTarget::TcpTls {
+                addr: rest.to_string(),
+            });
+        }
+        if let Some((scheme, _)) = s.split_once("://") {
+            anyhow::bail!(
+                "unknown relay uplink scheme '{scheme}://' (expected tcp+tls://, unix://, or vsock://; bare host:port means tcp+tls)"
+            );
+        }
+        Ok(UplinkTarget::TcpTls {
+            addr: s.to_string(),
+        })
+    }
+
+    /// True when the outer-TLS trust knobs are meaningful for this carrier.
+    fn has_outer_tls(&self) -> bool {
+        matches!(self, UplinkTarget::TcpTls { .. })
+    }
+}
+
+/// Object-safe byte-stream bound for the uplink carrier under the WS layer.
+trait UplinkIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> UplinkIo for T {}
+
+/// Reject outer-TLS trust knobs on carriers that have no outer TLS, instead of
+/// silently ignoring them: an operator who set `tofu` or a relay CA believes
+/// they configured a trust boundary, so a carrier that cannot honor it must
+/// say so loudly (config-vs-runtime drift is how fail-opens hide).
+fn validate_uplink_config(cfg: &RelayBridgeConfig, uplink: &UplinkTarget) -> Result<()> {
+    if uplink.has_outer_tls() {
+        return Ok(());
+    }
+    let mut offending = Vec::new();
+    if cfg.relay_ca_path.is_some() {
+        offending.push("relay_ca_path");
+    }
+    if cfg.relay_insecure {
+        offending.push("relay_insecure");
+    }
+    if cfg.relay_tofu {
+        offending.push("tofu");
+    }
+    if cfg.outer_client_cert.is_some() || cfg.outer_client_key.is_some() {
+        offending.push("outer_client_cert/outer_client_key");
+    }
+    if offending.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "[relay] {} only apply to a tcp+tls:// uplink; the configured socket \
+             carrier has no outer TLS (trust rides the end-to-end inner mTLS). \
+             Remove them, or dial the relay over tcp+tls://",
+            offending.join(", ")
+        )
+    }
+}
+
+#[cfg(unix)]
+async fn dial_unix_uplink(path: &std::path::Path) -> Result<Box<dyn UplinkIo>> {
+    Ok(Box::new(
+        tokio::net::UnixStream::connect(path)
+            .await
+            .with_context(|| format!("connecting to relay uplink socket {}", path.display()))?,
+    ))
+}
+
+#[cfg(not(unix))]
+async fn dial_unix_uplink(path: &std::path::Path) -> Result<Box<dyn UplinkIo>> {
+    anyhow::bail!(
+        "unix:// relay uplink ({}) requires a Unix platform",
+        path.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn dial_vsock_uplink(cid: u32, port: u32) -> Result<Box<dyn UplinkIo>> {
+    Ok(Box::new(
+        tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(cid, port))
+            .await
+            .with_context(|| format!("connecting to relay uplink vsock {cid}:{port}"))?,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn dial_vsock_uplink(cid: u32, port: u32) -> Result<Box<dyn UplinkIo>> {
+    anyhow::bail!("vsock:// relay uplink ({cid}:{port}) requires Linux (AF_VSOCK)")
+}
+
 /// One relay link for `cfg.node_id`: reconnect with capped backoff until `cancel`.
 async fn serve_link(
     cfg: RelayBridgeConfig,
@@ -481,50 +628,69 @@ async fn serve_once(
         .map_err(|e| anyhow::Error::msg(format!("loading relay signing key: {e}")))?;
     let pubkey = keypair.public_key().as_ref().to_vec();
 
-    // Outer TLS + WS to the relay. An operator-configured CA wins over remembered
-    // TOFU state; otherwise a stored pin wins, or opt-in TOFU records the leaf for
-    // next time (A2).
-    let stored_pin = std::fs::read_to_string(relay_pin_path(&cfg.data_dir))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let (tls_config, pin_verifier) = relay_client_config(
-        cfg.relay_ca_path.as_deref(),
-        cfg.relay_insecure,
-        stored_pin.as_deref(),
-        cfg.relay_tofu,
-        cfg.outer_client_cert.as_deref(),
-        cfg.outer_client_key.as_deref(),
-    )?;
-    let connector = TlsConnector::from(tls_config);
-    let tcp = TcpStream::connect(&cfg.relay_addr)
-        .await
-        .with_context(|| format!("connecting to relay {}", cfg.relay_addr))?;
-    let server_name = rustls::pki_types::ServerName::try_from(cfg.relay_host.clone())
-        .map_err(|_| anyhow::Error::msg(format!("invalid relay host '{}'", cfg.relay_host)))?;
-    let tls = connector
-        .connect(server_name, tcp)
-        .await
-        .context("relay outer TLS handshake")?;
-    // Persist a TOFU-observed pin so the next connection pins this leaf, and so
-    // enrollment can deliver it to clients.
-    if let Some(observed) = pin_verifier.as_ref().and_then(|v| v.observed_pin())
-        && let Err(e) = persist_relay_pin(&cfg.data_dir, &observed)
-    {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({ "error": format!("{e:#}") })),
-            "relay outer-cert TOFU: failed to persist the observed pin"
-        );
-    }
-    let uri: tokio_tungstenite::tungstenite::http::Uri = format!("wss://{}/", cfg.relay_host)
+    let uplink = UplinkTarget::parse(&cfg.relay_addr)?;
+    validate_uplink_config(cfg, &uplink)?;
+    let io: Box<dyn UplinkIo> = match &uplink {
+        UplinkTarget::TcpTls { addr } => {
+            // Outer TLS + WS to the relay. An operator-configured CA wins over
+            // remembered TOFU state; otherwise a stored pin wins, or opt-in TOFU
+            // records the leaf for next time (A2).
+            let stored_pin = std::fs::read_to_string(relay_pin_path(&cfg.data_dir))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (tls_config, pin_verifier) = relay_client_config(
+                cfg.relay_ca_path.as_deref(),
+                cfg.relay_insecure,
+                stored_pin.as_deref(),
+                cfg.relay_tofu,
+                cfg.outer_client_cert.as_deref(),
+                cfg.outer_client_key.as_deref(),
+            )?;
+            let connector = TlsConnector::from(tls_config);
+            let tcp = TcpStream::connect(addr)
+                .await
+                .with_context(|| format!("connecting to relay {addr}"))?;
+            let server_name = rustls::pki_types::ServerName::try_from(cfg.relay_host.clone())
+                .map_err(|_| {
+                    anyhow::Error::msg(format!("invalid relay host '{}'", cfg.relay_host))
+                })?;
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .context("relay outer TLS handshake")?;
+            // Persist a TOFU-observed pin so the next connection pins this leaf,
+            // and so enrollment can deliver it to clients.
+            if let Some(observed) = pin_verifier.as_ref().and_then(|v| v.observed_pin())
+                && let Err(e) = persist_relay_pin(&cfg.data_dir, &observed)
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({ "error": format!("{e:#}") })),
+                    "relay outer-cert TOFU: failed to persist the observed pin"
+                );
+            }
+            Box::new(tls)
+        }
+        UplinkTarget::Unix { path } => dial_unix_uplink(path).await?,
+        UplinkTarget::Vsock { cid, port } => dial_vsock_uplink(*cid, *port).await?,
+    };
+    // The WS URI host: the relay's server name on tcp+tls (it rides the outer
+    // SNI + Host header); a fixed placeholder on socket carriers, where there
+    // is no name to verify (all trust is the inner mTLS).
+    let (scheme, ws_host) = if uplink.has_outer_tls() {
+        ("wss", cfg.relay_host.as_str())
+    } else {
+        ("ws", "zeroclaw-uplink.invalid")
+    };
+    let uri: tokio_tungstenite::tungstenite::http::Uri = format!("{scheme}://{ws_host}/")
         .parse()
         .context("building relay ws uri")?;
     let request = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri)
         .with_sub_protocol(SUBPROTOCOL);
-    let (mut ws, _resp) = tokio_tungstenite::client_async(request, tls)
+    let (mut ws, _resp) = tokio_tungstenite::client_async(request, io)
         .await
         .context("relay websocket handshake")?;
 
@@ -1150,6 +1316,105 @@ mod node_id_tests {
             wait_for_new_link_registration(receiver, &cancel).await,
             RotationRegistration::Registered
         );
+    }
+}
+
+#[cfg(test)]
+mod uplink_target_tests {
+    use super::*;
+
+    fn bridge_cfg(url: &str) -> RelayBridgeConfig {
+        RelayBridgeConfig {
+            relay_addr: url.to_string(),
+            relay_host: "relay.test".into(),
+            node_id: "node".into(),
+            relay_token: None,
+            local_wss_addr: "127.0.0.1:9781".into(),
+            local_enroll_addr: None,
+            signing_key_pkcs8: Vec::new(),
+            relay_ca_path: None,
+            relay_insecure: false,
+            relay_tofu: false,
+            outer_client_cert: None,
+            outer_client_key: None,
+            max_conns: 4,
+            open_burst: 4,
+            open_rate_per_sec: 1.0,
+            data_dir: std::path::PathBuf::from("/tmp"),
+            node_id_rotation_days: 0,
+            rotation_allowed: false,
+        }
+    }
+
+    #[test]
+    fn parse_covers_all_carriers_and_backcompat() {
+        // Back-compat: a bare host:port is the tcp+tls carrier.
+        assert_eq!(
+            UplinkTarget::parse("relay.example.com:8443").unwrap(),
+            UplinkTarget::TcpTls {
+                addr: "relay.example.com:8443".into()
+            }
+        );
+        assert_eq!(
+            UplinkTarget::parse("tcp+tls://relay.example.com:8443").unwrap(),
+            UplinkTarget::TcpTls {
+                addr: "relay.example.com:8443".into()
+            }
+        );
+        assert_eq!(
+            UplinkTarget::parse("unix:///run/zeroclaw/relay.sock").unwrap(),
+            UplinkTarget::Unix {
+                path: "/run/zeroclaw/relay.sock".into()
+            }
+        );
+        // Nitro enclave: the parent instance is CID 3.
+        assert_eq!(
+            UplinkTarget::parse("vsock://3:5000").unwrap(),
+            UplinkTarget::Vsock { cid: 3, port: 5000 }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_malformed_targets() {
+        assert!(UplinkTarget::parse("").is_err());
+        assert!(UplinkTarget::parse("unix://").is_err());
+        assert!(UplinkTarget::parse("tcp+tls://").is_err());
+        assert!(UplinkTarget::parse("vsock://3").is_err());
+        assert!(UplinkTarget::parse("vsock://parent:5000").is_err());
+        assert!(UplinkTarget::parse("quic://relay:1").is_err());
+    }
+
+    #[test]
+    fn socket_carriers_reject_outer_tls_trust_knobs() {
+        // Silently ignoring a configured trust knob would be config-vs-runtime
+        // drift; the carrier that cannot honor it must refuse to start.
+        let mut cfg = bridge_cfg("unix:///run/zeroclaw/relay.sock");
+        cfg.relay_tofu = true;
+        let uplink = UplinkTarget::parse(&cfg.relay_addr).unwrap();
+        let err = validate_uplink_config(&cfg, &uplink)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tofu"), "got: {err}");
+
+        let mut cfg = bridge_cfg("vsock://3:5000");
+        cfg.relay_ca_path = Some("/etc/ca.pem".into());
+        cfg.outer_client_cert = Some("/etc/c.pem".into());
+        let uplink = UplinkTarget::parse(&cfg.relay_addr).unwrap();
+        let err = validate_uplink_config(&cfg, &uplink)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("relay_ca_path"), "got: {err}");
+        assert!(err.contains("outer_client_cert"), "got: {err}");
+
+        // The same knobs are fine on tcp+tls, and socket carriers with no
+        // outer knobs validate cleanly.
+        let mut cfg = bridge_cfg("relay.example.com:8443");
+        cfg.relay_tofu = true;
+        let uplink = UplinkTarget::parse(&cfg.relay_addr).unwrap();
+        assert!(validate_uplink_config(&cfg, &uplink).is_ok());
+        let cfg = bridge_cfg("unix:///run/zeroclaw/relay.sock");
+        let uplink = UplinkTarget::parse(&cfg.relay_addr).unwrap();
+        assert!(validate_uplink_config(&cfg, &uplink).is_ok());
     }
 }
 

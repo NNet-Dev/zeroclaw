@@ -284,7 +284,7 @@ fn content_type_for(path: &str) -> &'static str {
 }
 
 #[allow(clippy::result_large_err)]
-fn select_subprotocol(
+pub(crate) fn select_subprotocol(
     req: &tokio_tungstenite::tungstenite::handshake::server::Request,
     mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,
 ) -> std::result::Result<

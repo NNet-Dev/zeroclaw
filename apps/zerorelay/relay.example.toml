@@ -65,3 +65,14 @@ connect_rate_per_node = 20.0
 # blind-forwarder guarantee, which otherwise still holds for the RPC plane and
 # for zerocode/native enrollment (those never execute relay-served code).
 # enabled = false
+
+# Additional DAEMON-ONLY boundary listener with no outer TLS, for daemons on
+# the same host boundary (CLI: --daemon-listen). Client connections are refused
+# here - they use the main TLS bind. On a socket carrier the counterparty IS
+# the host, so outer TLS defends nothing; all trust rides the end-to-end inner
+# mTLS. On an AWS Nitro parent instance, bind the port the enclave daemon dials
+# as vsock://3:<port> (the parent is CID 3 from inside the enclave).
+# The unix socket file is created mode 0600 (same-user only); widen it
+# deliberately if the daemon runs as a different local user.
+# daemon_listen = "unix:///run/zerorelay/boundary.sock"
+# daemon_listen = "vsock://any:5000"

@@ -7195,7 +7195,12 @@ pub struct RelayConfig {
     /// Enable the relay bridge (default: false).
     #[serde(default)]
     pub enabled: bool,
-    /// Relay address to connect to, as `host:port`.
+    /// Relay uplink to connect to. `host:port` (or `tcp+tls://host:port`) dials
+    /// a relay over outer TLS; `unix:///path` dials a same-host forwarder over a
+    /// Unix socket; `vsock://<cid>:<port>` dials over AF_VSOCK (Linux; from an
+    /// AWS Nitro enclave the parent instance is CID 3). The outer-TLS trust
+    /// knobs below apply only to the tcp+tls form - the socket carriers have no
+    /// outer TLS and all trust rides the end-to-end inner mTLS.
     #[serde(default)]
     pub url: String,
     /// Opaque node-id this daemon registers under (clients dial this id). Leave

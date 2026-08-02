@@ -419,9 +419,62 @@ impl RelayServer {
                     Ok(frontdoor::Frontdoor::ServedHttp) => return,
                     Err(_) => return,
                 };
-                let _ = handle_conn(inner, *ws, cert_node_id).await;
+                let _ = handle_conn(inner, *ws, cert_node_id, true).await;
             });
         }
+    }
+}
+
+impl RelayServer {
+    /// Accept daemon uplinks over a plaintext byte-stream boundary listener
+    /// (Unix socket). No outer TLS and no frontdoor here: on a socket carrier
+    /// the counterparty IS the host, so an outer TLS layer defends nothing -
+    /// all client trust rides the end-to-end inner mTLS, exactly as on the TCP
+    /// path. Only DAEMON-role sessions are admitted; client Connect/Enroll
+    /// must enter through the TLS bind, where the outer layer, frontdoor
+    /// policy, and per-IP caps apply.
+    #[cfg(unix)]
+    pub async fn serve_unix_boundary(self, listener: tokio::net::UnixListener) -> Result<()> {
+        loop {
+            let (stream, _addr) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            self.spawn_boundary_session(stream);
+        }
+    }
+
+    /// vsock flavor of [`RelayServer::serve_unix_boundary`] (Linux AF_VSOCK).
+    /// On an AWS Nitro parent instance, bind the port the enclave daemon dials
+    /// as `vsock://3:<port>` (the parent is CID 3 from inside the enclave).
+    #[cfg(target_os = "linux")]
+    pub async fn serve_vsock_boundary(self, listener: tokio_vsock::VsockListener) -> Result<()> {
+        loop {
+            let (stream, _addr) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            self.spawn_boundary_session(stream);
+        }
+    }
+
+    /// One boundary session: WS handshake (relay subprotocol enforced), then
+    /// the daemon-only control path.
+    fn spawn_boundary_session<S>(&self, stream: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let ws =
+                match tokio_tungstenite::accept_hdr_async(stream, frontdoor::select_subprotocol)
+                    .await
+                {
+                    Ok(ws) => ws,
+                    Err(_) => return,
+                };
+            let _ = handle_conn(inner, ws, None, false).await;
+        });
     }
 }
 
@@ -440,6 +493,7 @@ async fn handle_conn<S>(
     inner: Arc<Inner>,
     mut ws: WebSocketStream<S>,
     cert_node_id: Option<String>,
+    allow_clients: bool,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -450,6 +504,20 @@ where
             node_id,
             relay_token,
         }) => handle_daemon(inner, ws, daemon_pubkey, node_id, relay_token).await,
+        Some(Control::Connect { .. } | Control::Enroll { .. }) if !allow_clients => {
+            // Daemon-only entry (the plaintext boundary listener): client
+            // sessions must come through the TLS bind, where the outer layer
+            // and per-IP caps apply.
+            let _ = send_control(
+                &mut ws,
+                &Control::error(
+                    "forbidden",
+                    "this listener admits daemon registrations only",
+                ),
+            )
+            .await;
+            Ok(())
+        }
         Some(Control::Connect { node_id }) => {
             handle_client(
                 inner,
@@ -1041,6 +1109,64 @@ mod tests {
         // A delivery to the now-unknown conn id is a silent no-op.
         deliver_conn_event(&conns, &to_daemon, 1, ConnEvent::Opened).await;
         assert!(daemon_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn boundary_listener_admits_daemons_and_refuses_clients() {
+        async fn first_control<S>(ws: &mut WebSocketStream<S>) -> Control
+        where
+            S: AsyncRead + AsyncWrite + Unpin,
+        {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Text(t))) => return Control::from_json(&t).unwrap(),
+                    Some(Ok(_)) => continue,
+                    other => panic!("boundary reply: {other:?}"),
+                }
+            }
+        }
+
+        let server = RelayServer::new(RelayConfig::default());
+
+        // Client-role first frame is refused on the boundary listener: client
+        // sessions belong on the TLS bind (outer layer + per-IP caps).
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        server.spawn_boundary_session(server_io);
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://boundary.test/", client_io)
+            .await
+            .expect("boundary ws handshake");
+        ws.send(Message::text(
+            Control::Connect {
+                node_id: "n".into(),
+            }
+            .to_json(),
+        ))
+        .await
+        .unwrap();
+        let reply = first_control(&mut ws).await;
+        assert!(
+            matches!(reply, Control::Error { ref code, .. } if code == "forbidden"),
+            "got: {reply:?}"
+        );
+
+        // Daemon-role Hello proceeds to the signed admission challenge.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        server.spawn_boundary_session(server_io);
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://boundary.test/", client_io)
+            .await
+            .expect("boundary ws handshake");
+        ws.send(Message::text(
+            Control::Hello {
+                daemon_pubkey: B64.encode([7u8; 32]),
+                node_id: "node-a".into(),
+                relay_token: None,
+            }
+            .to_json(),
+        ))
+        .await
+        .unwrap();
+        let reply = first_control(&mut ws).await;
+        assert!(matches!(reply, Control::Challenge { .. }), "got: {reply:?}");
     }
 
     #[test]

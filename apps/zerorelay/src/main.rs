@@ -109,6 +109,13 @@ struct Cli {
     /// relay.example.toml [frontdoor] for the trust implications.
     #[arg(long)]
     frontdoor: bool,
+
+    /// Additional DAEMON-ONLY boundary listener with no outer TLS, for daemons
+    /// on the same host boundary: `unix:///path` or `vsock://any:<port>`
+    /// (Linux; on a Nitro parent, the port the enclave dials at CID 3). Client
+    /// connections are refused here - they use the TLS bind.
+    #[arg(long)]
+    daemon_listen: Option<String>,
 }
 
 /// A `relay.toml`: every value optional, CLI flags override. The `[admission]`
@@ -125,6 +132,9 @@ struct FileConfig {
     limits: LimitsFile,
     #[serde(default)]
     frontdoor: FrontdoorFile,
+    /// Daemon-only plaintext boundary listener (`unix:///path` or
+    /// `vsock://any:<port>`); CLI `--daemon-listen` overrides.
+    daemon_listen: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -395,7 +405,98 @@ async fn main() -> Result<()> {
     let server = RelayServer::new(cfg);
     spawn_sighup_reloader(server.clone(), cli.config.clone(), overlay);
     spawn_status_dumper(server.clone(), cli.status_file.clone());
+    if let Some(target) = cli.daemon_listen.clone().or(file.daemon_listen.clone()) {
+        spawn_daemon_boundary(server.clone(), &target)?;
+    }
     server.serve(listener, acceptor).await
+}
+
+/// Bind and serve the daemon-only boundary listener (`--daemon-listen`).
+/// Plaintext by design: on a same-host socket the counterparty IS the host, so
+/// outer TLS defends nothing; all client trust is the end-to-end inner mTLS,
+/// and this listener admits daemon registrations only.
+fn spawn_daemon_boundary(server: RelayServer, target: &str) -> Result<()> {
+    if let Some(path) = target.strip_prefix("unix://") {
+        #[cfg(unix)]
+        {
+            let path = std::path::PathBuf::from(path);
+            if path.as_os_str().is_empty() {
+                anyhow::bail!("--daemon-listen unix:// needs a socket path");
+            }
+            // A stale socket file from a previous run blocks bind - but only
+            // ever unlink an actual socket, never a regular file an operator
+            // pointed at by mistake.
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    anyhow::bail!(
+                        "--daemon-listen path {} exists and is not a socket; refusing to replace it",
+                        path.display()
+                    );
+                }
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing stale socket {}", path.display()))?;
+            }
+            let listener = tokio::net::UnixListener::bind(&path)
+                .with_context(|| format!("binding daemon boundary socket {}", path.display()))?;
+            // Same-user only by default: the boundary admits daemon
+            // registrations, so keep the socket private and let the operator
+            // widen it deliberately if the daemon runs as another user.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            eprintln!(
+                "zerorelay daemon boundary listening on unix://{}",
+                path.display()
+            );
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_unix_boundary(listener).await {
+                    eprintln!("zerorelay daemon boundary (unix) exited: {e:#}");
+                }
+            });
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            anyhow::bail!("--daemon-listen unix:// requires a Unix platform");
+        }
+    }
+    if let Some(rest) = target.strip_prefix("vsock://") {
+        #[cfg(target_os = "linux")]
+        {
+            let (cid, port) = rest
+                .split_once(':')
+                .ok_or_else(|| anyhow::Error::msg("--daemon-listen vsock is vsock://any:<port>"))?;
+            let cid: u32 = if cid.eq_ignore_ascii_case("any") {
+                u32::MAX // VMADDR_CID_ANY
+            } else {
+                cid.parse()
+                    .with_context(|| format!("vsock cid '{cid}' is not a u32 (or 'any')"))?
+            };
+            let port: u32 = port
+                .parse()
+                .with_context(|| format!("vsock port '{port}' is not a u32"))?;
+            let listener = tokio_vsock::VsockListener::bind(tokio_vsock::VsockAddr::new(cid, port))
+                .with_context(|| format!("binding daemon boundary vsock {cid}:{port}"))?;
+            eprintln!("zerorelay daemon boundary listening on vsock://{cid}:{port}");
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_vsock_boundary(listener).await {
+                    eprintln!("zerorelay daemon boundary (vsock) exited: {e:#}");
+                }
+            });
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = rest;
+            anyhow::bail!("--daemon-listen vsock:// requires Linux (AF_VSOCK)");
+        }
+    }
+    anyhow::bail!(
+        "--daemon-listen '{target}' is not supported: expected unix:///path or vsock://any:<port> (daemons on TCP use the main TLS bind)"
+    )
 }
 
 /// On SIGUSR1, snapshot per-node metrics to stderr (and to `--status-file` when

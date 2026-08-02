@@ -418,6 +418,44 @@ enroll through it; daemon registration, zerocode clients, and the tunneled RPC
 plane are unaffected. The enrollment page itself carries the same trust note,
 and `zerorelay` logs a warning at startup while the frontdoor is on.
 
+### 3e. Socket uplinks: unix and vsock carriers (enclave deployments)
+
+The daemon's uplink to its relay does not have to be TCP. `[relay].url` also
+accepts two socket carriers:
+
+```toml
+[relay]
+enabled = true
+url = "unix:///run/zeroclaw/boundary.sock"   # same-host forwarder
+# url = "vsock://3:5000"                     # from an AWS Nitro enclave: the
+                                             # parent instance is CID 3
+```
+
+and `zerorelay` (or a vendored forwarder speaking the relay protocol) accepts
+daemons on a matching boundary listener:
+
+```sh
+zerorelay --bind 0.0.0.0:8443 --daemon-listen vsock://any:5000
+```
+
+Rules of the socket carriers:
+
+- **No outer TLS.** On a same-host or host-boundary socket the counterparty is
+  the host itself; an outer TLS layer defends nothing there and is dropped.
+  All trust rides the **end-to-end inner mTLS**, exactly as on the TCP path -
+  the relay still only ever forwards ciphertext. The outer-TLS trust knobs
+  (`relay_ca_path`, `tofu`, `relay_insecure`, outer client certs) are refused
+  at startup on a socket uplink rather than silently ignored.
+- **Daemon-only boundary.** The `--daemon-listen` listener admits daemon
+  registrations only; client `Connect`/`Enroll` sessions are refused there and
+  use the main TLS bind, where the outer layer, frontdoor policy, and per-IP
+  rate caps apply.
+- **The signed Ed25519 registration handshake is unchanged** on every carrier.
+- **Intended deployment:** a daemon inside an enclave or network-isolated
+  sandbox whose only egress is one socket - e.g. an AWS Nitro Enclave, where
+  vsock is the only I/O channel and the parent EC2 instance (CID 3) runs
+  `zerorelay` as the blind forwarder to the outside world.
+
 ---
 
 ## Configuration reference
@@ -455,7 +493,7 @@ and `zerorelay` logs a warning at startup while the frontdoor is on.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `false` | Enable the relay bridge (requires `[wss]`) |
-| `url` | (empty) | Relay address `host:port`; required when enabled |
+| `url` | (empty) | Relay uplink; required when enabled. `host:port` / `tcp+tls://host:port` = outer TLS over TCP; `unix:///path` = same-host socket, no outer TLS; `vsock://<cid>:<port>` = AF_VSOCK (Linux; from a Nitro enclave the parent is CID 3). Outer-TLS knobs below apply ONLY to the tcp+tls form and are refused on socket carriers |
 | `node_id` | (empty) | Empty auto-mints + persists a 128-bit id; set to pin one |
 | `token` | (empty, secret) | Shared-secret presented at registration |
 | `relay_ca_path` | (empty) | PEM CA for the relay's outer cert; empty uses public roots |
@@ -486,13 +524,15 @@ and `zerorelay` logs a warning at startup while the frontdoor is on.
 | `[limits].accept_burst_per_ip` / `accept_rate_per_ip` | `30` / `10.0` | Per-IP handshake token bucket |
 | `[limits].connect_burst_per_node` / `connect_rate_per_node` | `60` / `20.0` | Per-node connect token bucket |
 | `[frontdoor].enabled` | `false` | Serve the browser enrollment page (see 3d: makes the relay a trusted code origin for enrolling browsers) |
+| `daemon_listen` | (none) | Extra DAEMON-ONLY plaintext boundary listener: `unix:///path` or `vsock://any:<port>` (Linux). Clients are refused here; trust is the inner mTLS (see 3e) |
 
 ### zerorelay CLI (overrides `relay.toml`)
 
 `--config` `--bind` `--tls-cert` `--tls-key` `--tls-dir` `--tls-san` (repeatable)
 `--registration-mode` `--allow` (repeatable) `--deny` (repeatable) `--relay-token`
 `--max-conns-per-node` `--idle-timeout-secs` `--lease-ttl-secs` `--status-file`
-`--frontdoor` (opt-in; see 3d for the trust implications).
+`--frontdoor` (opt-in; see 3d for the trust implications)
+`--daemon-listen unix:///path | vsock://any:<port>` (daemon-only boundary; see 3e).
 Subcommands: `healthcheck [--addr 127.0.0.1:8443]`, `status --file <path>`.
 
 ### zerocode `[connection.wss]` and CLI

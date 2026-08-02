@@ -220,6 +220,129 @@ async fn zerocode_to_relay_to_daemon_full_path() {
     cancel.cancel();
 }
 
+/// The enclave-shaped topology (Phase 7): the daemon bridge dials its uplink
+/// over a UNIX SOCKET boundary (no outer TLS - the socket carrier's trust is
+/// the end-to-end inner mTLS), the relay listens for daemons on that boundary,
+/// and clients still arrive over the TLS bind. The inner mTLS session must
+/// round-trip unchanged across the socket carrier.
+#[cfg(unix)]
+#[tokio::test]
+async fn full_path_over_unix_socket_uplink() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // Daemon mTLS materials + an issued client cert (identical to the TCP leg).
+    let dir = tempfile::tempdir().unwrap();
+    let mats = zeroclaw_tls::ensure_server_materials(dir.path(), &[]).unwrap();
+    let acceptor: TlsAcceptor = zeroclaw_runtime::rpc::wss::build_tls_acceptor(
+        mats.server_cert_path.to_str().unwrap(),
+        mats.server_key_path.to_str().unwrap(),
+        mats.ca_cert_path.to_str().unwrap(),
+        &[],
+        "",
+    )
+    .unwrap();
+    let ca_pem = std::fs::read_to_string(&mats.ca_cert_path).unwrap();
+    let ca_key_pem = std::fs::read_to_string(&mats.ca_key_path).unwrap();
+    let issued = zeroclaw_tls::issue_client_cert(&ca_pem, &ca_key_pem, "enclave-device").unwrap();
+    let cert_f = write_temp(&issued.cert_pem);
+    let key_f = write_temp(&issued.key_pem);
+    let client_chain = zeroclaw_tls::load_certs(cert_f.path().to_str().unwrap()).unwrap();
+    let client_key = zeroclaw_tls::load_private_key(key_f.path().to_str().unwrap()).unwrap();
+
+    // Daemon WSS echo listener (the inner hop, unchanged by the carrier).
+    let wss = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wss_addr = wss.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = wss.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                    return;
+                };
+                if let Some(Ok(msg)) = ws.next().await {
+                    let _ = ws.send(msg).await;
+                    let _ = ws.flush().await;
+                }
+            });
+        }
+    });
+
+    // ONE relay, TWO listeners: clients on TCP + outer TLS, daemons on the
+    // plaintext unix boundary.
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay_acceptor = relay_outer_acceptor();
+    let sock_path = dir.path().join("boundary.sock");
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let server = zerorelay::RelayServer::new(zerorelay::RelayConfig::default());
+    tokio::spawn(server.clone().serve(relay_listener, relay_acceptor));
+    tokio::spawn(server.serve_unix_boundary(unix_listener));
+
+    // The bridge dials unix:// with NO outer-TLS knobs (they would be refused).
+    let signing_key = zeroclaw_runtime::relay::ensure_signing_key(dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(zeroclaw_runtime::relay::run_relay_bridge(
+        zeroclaw_runtime::relay::RelayBridgeConfig {
+            relay_addr: format!("unix://{}", sock_path.display()),
+            relay_host: "unused-on-socket-carriers".into(),
+            node_id: "enclave-device".into(),
+            relay_token: None,
+            local_wss_addr: format!("127.0.0.1:{}", wss_addr.port()),
+            local_enroll_addr: None,
+            signing_key_pkcs8: signing_key,
+            relay_ca_path: None,
+            relay_insecure: false,
+            relay_tofu: false,
+            outer_client_cert: None,
+            outer_client_key: None,
+            max_conns: 16,
+            open_burst: 60,
+            open_rate_per_sec: 20.0,
+            data_dir: std::path::PathBuf::from("/nonexistent-rotation-off"),
+            node_id_rotation_days: 0,
+            rotation_allowed: false,
+        },
+        cancel.clone(),
+    ));
+
+    // Client side is untouched by the daemon's carrier: outer TLS to the relay,
+    // inner WSS + mTLS end-to-end to the daemon.
+    let client_io =
+        dial_relay_with_retry(relay_addr, "enclave-device", RelayClientRoute::Wss).await;
+    let inner_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(NoServerVerify))
+    .with_client_auth_cert(client_chain, client_key)
+    .unwrap();
+    let connector = tokio_tungstenite::Connector::Rustls(Arc::new(inner_cfg));
+    let (mut ws, _resp) = tokio_tungstenite::client_async_tls_with_config(
+        "wss://enclave-device/",
+        client_io,
+        None,
+        Some(connector),
+    )
+    .await
+    .expect("inner WSS + mTLS must complete through the unix-uplinked relay");
+
+    ws.send(Message::Text("enclave-ping".into())).await.unwrap();
+    let echoed = ws.next().await.expect("echo").expect("ws message");
+    assert_eq!(
+        echoed.into_text().unwrap(),
+        "enclave-ping",
+        "echo did not round-trip via the unix-socket uplink"
+    );
+
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn enrollment_post_round_trips_through_relay_route() {
     let _ = rustls::crypto::ring::default_provider().install_default();
